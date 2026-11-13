@@ -185,7 +185,7 @@ impl<'a> EnclosedCurve<'a> {
     /// `curve_derivs_over` order 1. Never a plain slope wrapped after.
     fn derivs_over(&self, t: Ivl) -> Result<Option<[Ivl; 3]>> {
         match self {
-            Self::Line(line) => Ok(Self::line_deriv(line)),
+            Self::Line(line) => Ok(Self::line_deriv(line, t)),
             Self::Nurbs(net) => {
                 let derivatives = curve_derivs_over(net, t, 1, None)?;
                 Ok(derivatives.get(1).map(|p| [p.x, p.y, p.z]))
@@ -193,10 +193,14 @@ impl<'a> EnclosedCurve<'a> {
         }
     }
 
-    /// The line's enclosure over `t`: the affine NURBS-to-STEP parameter map, with every
-    /// subtraction, division and multiplication enclosed (`Line::evaluate_point`).
-    fn line_over(line: &Line, t: Ivl) -> Option<[Ivl; 3]> {
+    /// The line's affine NURBS-to-STEP parameter map over `t`, enclosed: the step the
+    /// point maps to and the map's slope (the map is affine, so the slope is its
+    /// derivative). One shape for [`Self::line_over`] and [`Self::line_deriv`]: the
+    /// bounded / `inside_out` / zero-length validation, then the enclosed quotient and
+    /// products (`Line::evaluate_point`). `None` for a bounded line of no length.
+    fn line_map(line: &Line, t: Ivl) -> Option<(Ivl, Ivl)> {
         let mut step = t;
+        let mut slope = Ivl::from(1.0);
         if line.is_bounded() {
             let nurb = line.natural_interval();
             let domain = line.step_interval();
@@ -204,16 +208,26 @@ impl<'a> EnclosedCurve<'a> {
             if length.lo.is_nan() || length.lo <= 0.0 || crate::geom::tol::is_zero(nurb.length()) {
                 return None;
             }
-            let along = if line.inside_out() {
-                (Ivl::from(nurb.max()) - t) / length
+            let span = Ivl::from(domain.max()) - Ivl::from(domain.min());
+            let (sign, along) = if line.inside_out() {
+                (-1.0, (Ivl::from(nurb.max()) - t) / length)
             } else {
-                (t - Ivl::from(nurb.min())) / length
+                (1.0, (t - Ivl::from(nurb.min())) / length)
             };
-            step = Ivl::from(domain.min())
-                + along * (Ivl::from(domain.max()) - Ivl::from(domain.min()));
+            step = Ivl::from(domain.min()) + along * span;
+            slope = Ivl::from(sign) / length * span;
         } else if line.inside_out() {
             step = Ivl::from(0.0) - step;
+            slope = Ivl::from(-1.0);
         }
+        Some((step, slope))
+    }
+
+    /// The line's enclosure over `t`: the affine NURBS-to-STEP parameter map
+    /// ([`Self::line_map`]), with every subtraction, division and multiplication
+    /// enclosed (`Line::evaluate_point`).
+    fn line_over(line: &Line, t: Ivl) -> Option<[Ivl; 3]> {
+        let (step, _) = Self::line_map(line, t)?;
         let p = line.line_point();
         let v = line.line_vector();
         let s = step * Ivl::from(line.line_scale());
@@ -224,26 +238,10 @@ impl<'a> EnclosedCurve<'a> {
         ])
     }
 
-    /// The line's derivative: [`Self::line_over`]'s map's slope (the map is affine), the
+    /// The line's derivative: [`Self::line_map`]'s slope (the map is affine), the
     /// quotient and products enclosed.
-    fn line_deriv(line: &Line) -> Option<[Ivl; 3]> {
-        let mut slope = Ivl::from(1.0);
-        if line.is_bounded() {
-            let nurb = line.natural_interval();
-            let domain = line.step_interval();
-            let length = Ivl::from(nurb.max()) - Ivl::from(nurb.min());
-            if length.lo.is_nan() || length.lo <= 0.0 || crate::geom::tol::is_zero(nurb.length()) {
-                return None;
-            }
-            let along_slope = if line.inside_out() {
-                Ivl::from(-1.0) / length
-            } else {
-                Ivl::from(1.0) / length
-            };
-            slope = along_slope * (Ivl::from(domain.max()) - Ivl::from(domain.min()));
-        } else if line.inside_out() {
-            slope = Ivl::from(-1.0);
-        }
+    fn line_deriv(line: &Line, t: Ivl) -> Option<[Ivl; 3]> {
+        let (_, slope) = Self::line_map(line, t)?;
         let p = line.line_vector();
         let s = slope * Ivl::from(line.line_scale());
         Some([s * Ivl::from(p.x), s * Ivl::from(p.y), s * Ivl::from(p.z)])
@@ -258,7 +256,7 @@ impl<'a> EnclosedCurve<'a> {
 /// # Errors
 /// Cancellation is propagated. An unavailable certificate returns `false`, so the
 /// executive takes the ordinary re-intersection path instead of keeping this edge.
-pub(super) fn separated(
+pub(crate) fn separated(
     kernel: &Kernel,
     curve: &Curve,
     interval: &Extent1d,
@@ -335,10 +333,10 @@ pub(super) fn separated(
 
 // ---- Endpoint contact (issue #13622) ----------------------------------------------------
 
-// The section is called by `refuse_kept_edges_not_clear` (issue #13622's gate); the
-// regression tests below are its callers until that wiring lands, so it stands exempt
-// from `dead_code` until then.
-#[allow(dead_code)]
+// The section certifies the clips of the crossed-boundary reconstruction
+// (`topology::brep::local_operation`'s `contact_proof` builds these requests, and its
+// `validate_completed_boundary` re-checks the records the kept-edge gate reads); the
+// regression tests below call the stages directly.
 pub(crate) mod endpoint_contact {
     use super::{
         round_up, surface_distance_lower_bound, Curve, EnclosedCurve, Extent1d, Ivl, Kernel,
@@ -926,9 +924,33 @@ pub(crate) mod endpoint_contact {
         Ok(None)
     }
 
+    /// One endpoint-contact certificate's request (issue #13622): the edge's curve over
+    /// the interval to certify, its contact on the moved face (the parameter and the
+    /// intended point), the face with its trimmed region and the summed tolerance bound
+    /// ([`all_clear`](super::all_clear)'s). It bundles the parameter clump
+    /// [`separated_ending_on_face`] and the reconstruction's `contact_proof` share.
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) struct ContactRequest<'a> {
+        /// The edge's curve over `interval`.
+        pub(crate) curve: &'a Curve,
+        /// The interval to certify (the rebuilt edge's retained part).
+        pub(crate) interval: &'a Extent1d,
+        /// The contact's parameter on the curve.
+        pub(crate) contact_t: f64,
+        /// The contact's intended point.
+        pub(crate) contact_point: Point3,
+        /// The moved face the contact is on (`face.uv_box` bounds the remainder's tests).
+        pub(crate) face: &'a MovedFace,
+        /// The face's trimmed region (`region`'s loops' UV trim curves).
+        pub(crate) region: &'a TrimRegion,
+        /// The summed tolerance bound, as [`all_clear`](super::all_clear) computes it.
+        /// It is not summed with `face.tolerance` here.
+        pub(crate) tolerance: f64,
+    }
+
     /// The ENDPOINT-CONTACT certificate (issue #13622): a rebuilt edge may legitimately END
     /// ON a moved face, which [`separated`](super::separated) refuses. `Proved` iff the edge's contact at
-    /// `contact_t` (the point `contact_point`) is proved to be its only contact with the
+    /// the request's `contact_t` (the point `contact_point`) is proved to be its only contact with the
     /// face's part over `face.uv_box`:
     ///
     /// 1. INCIDENCE: `|F(contact_t) - contact_point| <= tolerance`, rounded interval
@@ -947,24 +969,26 @@ pub(crate) mod endpoint_contact {
     ///    contact with the surface (`remainder_clearance`).
     ///
     /// Anything unproved refuses (`Unproved` names the certificate): a cap exceeded never
-    /// accepts. `face.tolerance` is not summed here: `tolerance` is the caller's summed
-    /// bound, as [`all_clear`](super::all_clear) computes it.
+    /// accepts. `window` is the isolation window's half-width around `contact_t`; `budget`
+    /// caps each stage's boxes (at most [`CONTACT_BUDGET`]).
     ///
     /// # Errors
     /// Cancellation is propagated; every other failure proves nothing (`Unproved`).
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn separated_ending_on_face(
         kernel: &Kernel,
-        curve: &Curve,
-        interval: &Extent1d,
-        contact_t: f64,
-        contact_point: Point3,
-        face: &MovedFace,
-        region: &TrimRegion,
-        tolerance: f64,
+        request: ContactRequest<'_>,
         window: f64,
         budget: usize,
     ) -> Result<ContactProof> {
+        let ContactRequest {
+            curve,
+            interval,
+            contact_t,
+            contact_point,
+            face,
+            region,
+            tolerance,
+        } = request;
         let budget = budget.min(CONTACT_BUDGET);
         let mut report = ContactReport {
             incidence: f64::INFINITY,
@@ -1329,8 +1353,8 @@ pub(crate) mod endpoint_contact {
 #[cfg(test)]
 mod tests {
     use super::endpoint_contact::{
-        remainder_clearance, separated_ending_on_face, ContactProof, ContactRefusal, TrimLoop,
-        TrimRegion, TrimSegment,
+        remainder_clearance, separated_ending_on_face, ContactProof, ContactRefusal,
+        ContactRequest, TrimLoop, TrimRegion, TrimSegment,
     };
     use super::*;
     use crate::math::{Point2, Vec3};
@@ -1626,7 +1650,18 @@ mod tests {
         // whole edge, so the gap zone is covered with it)
         for (name, t) in [("pre-tightened", T_PRE), ("post-tightened", T_POST)] {
             let proof = separated_ending_on_face(
-                &k, &curve, &interval, 0.0, a, &face, &region, t, 1.0, 4096,
+                &k,
+                ContactRequest {
+                    curve: &curve,
+                    interval: &interval,
+                    contact_t: 0.0,
+                    contact_point: a,
+                    face: &face,
+                    region: &region,
+                    tolerance: t,
+                },
+                1.0,
+                4096,
             )
             .unwrap();
             let ContactProof::Proved(report) = &proof else {
@@ -1676,7 +1711,18 @@ mod tests {
         // (1) the coarse window holds the second crossing: it cannot be excluded, so the
         // isolation refuses on its side
         let coarse = separated_ending_on_face(
-            &k, &bent, &interval, 0.0, a, &face, &region, T_POST, 1.0, 4096,
+            &k,
+            ContactRequest {
+                curve: &bent,
+                interval: &interval,
+                contact_t: 0.0,
+                contact_point: a,
+                face: &face,
+                region: &region,
+                tolerance: T_POST,
+            },
+            1.0,
+            4096,
         )
         .unwrap();
         println!("T2 coarse window: {coarse:?}");
@@ -1693,7 +1739,18 @@ mod tests {
         // (2) a narrow window isolates the contact and the remainder carries the
         // crossing: refused on the remainder side
         let narrow = separated_ending_on_face(
-            &k, &bent, &interval, 0.0, a, &face, &region, T_POST, 0.1, 4096,
+            &k,
+            ContactRequest {
+                curve: &bent,
+                interval: &interval,
+                contact_t: 0.0,
+                contact_point: a,
+                face: &face,
+                region: &region,
+                tolerance: T_POST,
+            },
+            0.1,
+            4096,
         )
         .unwrap();
         println!("T2 narrow window: {narrow:?}");
@@ -1746,7 +1803,18 @@ mod tests {
         assert!(g(0.5).abs() < 1.0e-12, "{}", g(0.5));
         assert!(g(0.4) > 0.0 && g(0.6) > 0.0, "{} {}", g(0.4), g(0.6));
         let proof = separated_ending_on_face(
-            &k, &touch, &interval, 0.0, a, &face, &region, T_POST, 0.1, 4096,
+            &k,
+            ContactRequest {
+                curve: &touch,
+                interval: &interval,
+                contact_t: 0.0,
+                contact_point: a,
+                face: &face,
+                region: &region,
+                tolerance: T_POST,
+            },
+            0.1,
+            4096,
         )
         .unwrap();
         println!("T3 touch: {proof:?}");
@@ -1800,7 +1868,18 @@ mod tests {
             let curve = Curve::from(Line::from_points(a, a + dir_at(deg), 3));
             for t in [T_PRE, T_POST] {
                 let proof = separated_ending_on_face(
-                    &k, &curve, &interval, 0.0, a, &face, &region, t, 0.25, 4096,
+                    &k,
+                    ContactRequest {
+                        curve: &curve,
+                        interval: &interval,
+                        contact_t: 0.0,
+                        contact_point: a,
+                        face: &face,
+                        region: &region,
+                        tolerance: t,
+                    },
+                    0.25,
+                    4096,
                 )
                 .unwrap();
                 assert!(
@@ -1882,7 +1961,18 @@ mod tests {
         let a = Point3::new(0.0, 1.0, 0.0);
         for (name, t) in [("pre-tightened", T_PRE), ("post-tightened", T_POST)] {
             let proof = separated_ending_on_face(
-                &k, &curve, &interval, 0.0, a, &face, &region, t, 1.0, 4096,
+                &k,
+                ContactRequest {
+                    curve: &curve,
+                    interval: &interval,
+                    contact_t: 0.0,
+                    contact_point: a,
+                    face: &face,
+                    region: &region,
+                    tolerance: t,
+                },
+                1.0,
+                4096,
             )
             .unwrap();
             let ContactProof::Proved(report) = &proof else {
@@ -1896,7 +1986,18 @@ mod tests {
         }
         // a starved budget refuses
         let starved = separated_ending_on_face(
-            &k, &curve, &interval, 0.0, a, &face, &region, T_POST, 1.0, 0,
+            &k,
+            ContactRequest {
+                curve: &curve,
+                interval: &interval,
+                contact_t: 0.0,
+                contact_point: a,
+                face: &face,
+                region: &region,
+                tolerance: T_POST,
+            },
+            1.0,
+            0,
         )
         .unwrap();
         assert!(
@@ -1953,13 +2054,15 @@ mod tests {
         let curve = Curve::from(Line::from_points(p, Point3::new(p.x, p.y, p.z + 1.0), 3));
         let proof = separated_ending_on_face(
             &k,
-            &curve,
-            &Extent1d::from_min_max(0.0, 1.0),
-            0.0,
-            p,
-            &named_moved_face(&surface),
-            &region,
-            T_POST,
+            ContactRequest {
+                curve: &curve,
+                interval: &Extent1d::from_min_max(0.0, 1.0),
+                contact_t: 0.0,
+                contact_point: p,
+                face: &named_moved_face(&surface),
+                region: &region,
+                tolerance: T_POST,
+            },
             0.25,
             4096,
         )
@@ -2022,13 +2125,15 @@ mod tests {
         let curve = Curve::from(Line::from_points(p, Point3::new(p.x, p.y, p.z + 1.0), 3));
         let proof = separated_ending_on_face(
             &k,
-            &curve,
-            &Extent1d::from_min_max(0.0, 1.0),
-            0.0,
-            p,
-            &named_moved_face(&surface),
-            &region,
-            T_POST,
+            ContactRequest {
+                curve: &curve,
+                interval: &Extent1d::from_min_max(0.0, 1.0),
+                contact_t: 0.0,
+                contact_point: p,
+                face: &named_moved_face(&surface),
+                region: &region,
+                tolerance: T_POST,
+            },
             0.25,
             4096,
         )
@@ -2089,13 +2194,15 @@ mod tests {
         let region = named_region(&surface);
         let proof = separated_ending_on_face(
             &k,
-            &named_edge(),
-            &Extent1d::from_min_max(0.0, 1.0),
-            0.0,
-            Point3::new(0.0, 1.0, 0.0),
-            &face,
-            &region,
-            T_POST,
+            ContactRequest {
+                curve: &named_edge(),
+                interval: &Extent1d::from_min_max(0.0, 1.0),
+                contact_t: 0.0,
+                contact_point: Point3::new(0.0, 1.0, 0.0),
+                face: &face,
+                region: &region,
+                tolerance: T_POST,
+            },
             1.0,
             4096,
         )

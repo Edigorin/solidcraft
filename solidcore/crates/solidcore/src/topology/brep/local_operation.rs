@@ -288,11 +288,11 @@ fn local_operation_recorded(
     // face can cross (the defect), whose events the reconstruction classifies. An edge
     // beside a moved face is rebuilt by the executive and reaches the repair only
     // through the cut corner's gaps.
-    let mut crossable: BTreeSet<u32> = BTreeSet::new();
+    let mut crossable: BTreeSet<crate::topology::EdgeId> = BTreeSet::new();
     for e in bp1::edges(b, None)? {
         let faces = crate::topology::edge::faces(b, e, None)?;
         if faces.iter().all(|f| !moved.contains(f)) {
-            crossable.insert(e.index());
+            crossable.insert(e);
         }
     }
 
@@ -410,35 +410,40 @@ fn refuse_kept_edges_not_clear(
     }
     let kept: Vec<KeptEdge> = kept
         .iter()
-        .filter(|(e, _)| !reconstruction.reconstructed_kept().contains(&e.index()))
+        .filter(|(e, _)| !reconstruction.reconstructed_kept().contains(e))
         .map(|(_, edge)| edge.clone())
         .collect();
     // a reconstructed kept edge's crossing is certified by its recorded endpoint
-    // contact (`Reconstruction::proofs`, the records the gate is wired to): the rebuilt
-    // edge ends on the moved face, proved there and nowhere else
+    // contacts (`Reconstruction::proofs`, the records the gate is wired to): every
+    // SURVIVING rebuilt result edge of the group carries its OWN
+    // `ContactProof::Proved` (lamina twins map one original to several result edges,
+    // and one twin's proof never certifies another), while a severed or removed edge
+    // needs no proof (it is not in the result). A group where one twin has a proof and
+    // another surviving rebuilt twin does not refuses.
     for original in reconstruction.reconstructed_kept() {
-        let proved = reconstruction
+        for result_edge in reconstruction
             .map()
             .get(original)
             .map(Vec::as_slice)
             .unwrap_or_default()
-            .iter()
-            .any(|result_edge| {
-                reconstruction.proofs().iter().any(|(e, proof)| {
-                    e == result_edge
-                        && matches!(proof, clearance::endpoint_contact::ContactProof::Proved(_))
-                })
+        {
+            if !b.edges().iter().any(|(x, _)| x == *result_edge) {
+                // severed or removed: gone from the result, no proof to carry
+                continue;
+            }
+            let proved = reconstruction.proofs().iter().any(|(e, proof)| {
+                e == result_edge
+                    && matches!(proof, clearance::endpoint_contact::ContactProof::Proved(_))
             });
-        if !proved {
-            return Err(Failure::new(
-                OP,
-                OffsetFailure::Reconstruction {
-                    why: ReconstructionRefusal::ClipUncertified {
-                        edge: crate::topology::EdgeId::from_index(*original),
+            if !proved {
+                return Err(Failure::new(
+                    OP,
+                    OffsetFailure::Reconstruction {
+                        why: ReconstructionRefusal::ClipUncertified { edge: *original },
                     },
-                },
-            )
-            .into_error());
+                )
+                .into_error());
+            }
         }
     }
     if kept.is_empty() || moved_faces.is_empty() {
@@ -1372,10 +1377,10 @@ fn move_faces(k: &mut Kernel, b: &mut Brep, new_brep: &mut Brep) -> Result<()> {
 const CORRESPONDENCE_MARK: u64 = 9_998;
 
 /// The original-edge correspondence of one local operation (issue #13622): each
-/// original edge's arena index to the result edges carrying its mark. One original may
+/// original edge to the result edges carrying its mark. One original may
 /// map to several result edges (the lamina twins of a rebuilt edge); a result edge
 /// names at most one original (one mark id per object).
-pub(crate) type EdgeMap = BTreeMap<u32, Vec<crate::topology::EdgeId>>;
+pub(crate) type EdgeMap = BTreeMap<crate::topology::EdgeId, Vec<crate::topology::EdgeId>>;
 
 /// Marks every original edge of `b` with its arena index ([`CORRESPONDENCE_MARK`]),
 /// beside the moved faces' [`MOVED_FACE_MARK`]s.
@@ -1404,7 +1409,9 @@ fn capture_edge_correspondence(b: &mut Brep) -> Result<EdgeMap> {
             .collect();
         for (h, value) in handles {
             if let Some(index) = value.and_then(|i| u32::try_from(i).ok()) {
-                out.entry(index).or_default().push(e);
+                out.entry(crate::topology::EdgeId::from_index(index))
+                    .or_default()
+                    .push(e);
             }
             b.remove_attribute(EntityRef::Edge(e), h)?;
         }
@@ -1569,8 +1576,12 @@ struct EdgeCrossing {
 /// - [`CrossEvent::Clear`] where [`clearance::all_clear`] proves the edge clear of the
 ///   face by their summed `tolerance`, or where the cut's point certifies off the
 ///   face's trimmed region (`ContactProof::Outside`), or where the edge bounds the
-///   face itself (its curve lies in the face's surface: its fate follows the cut
-///   corner's reconstruction, not a clip of its own);
+///   face itself (its curve lies in the face's surface) AND the certified strict
+///   predicate confirms it clear of the trimmed region (`clearance::separated` over
+///   the trim curves' UV box). A sampled tolerance band only suggests that class: it
+///   is never accepted on its own, and where neither certificate holds and no
+///   endpoint contact certifies below, the edge is not clear (the event logic takes
+///   the clip/rebuild path or refuses);
 /// - [`CrossEvent::Trimmed`] or [`CrossEvent::Removed`] where the cut certifies: the
 ///   clip is the line's meeting with the face's plane (the sides at the interval's end
 ///   vertices, exact data), the retained interval is the part on the solid's side of the
@@ -1623,15 +1634,29 @@ fn classify_edge_crossing(
     // the edge bounds the face itself when its whole curve lies in the face's surface:
     // the side stays within the tolerance band over the interval (its max for a line is
     // at an end; sampled at the ends and the thirds otherwise, as production's gap
-    // measurements are, `docs/validity-and-tolerances.md` §5.2). Its fate follows the
-    // cut corner's reconstruction, not a clip of its own. Anything past the band is a
-    // cut below.
+    // measurements are, `docs/validity-and-tolerances.md` §5.2). The sampled band only
+    // SUGGESTS the class: before it classifies the edge `Clear`, the certified strict
+    // predicate must confirm it — `clearance::separated` against the moved face's
+    // trimmed region (the kept-edge test over the trim curves' UV box), never the
+    // samples alone. Without that certificate and without an endpoint contact to
+    // certify below, the edge is not clear: the event logic decides (the clip/rebuild
+    // path or a typed refusal). Anything past the band is a cut below.
     let mut band = g0.abs().max(g1.abs());
     for f in [0.25, 0.5, 0.75] {
         let t = t0 + (t1 - t0) * f;
         band = band.max(end_side(t)?.abs());
     }
-    if band <= tolerance {
+    let bounds_face = band <= tolerance;
+    if bounds_face
+        && clearance::separated(
+            k,
+            curve,
+            interval,
+            &face.moved.surface,
+            face.moved.uv_box.as_ref(),
+            tolerance,
+        )?
+    {
         return Ok(clear);
     }
     // lambda: the fraction of the interval where the side is zero
@@ -1651,12 +1676,13 @@ fn classify_edge_crossing(
         // the side falls: the solid side is the high part [lambda, 1]
         (lambda, 1.0_f64)
     };
-    let width = hi.clamp(0.0, 1.0) - lo.clamp(0.0, 1.0);
+    let width = unit_clamp(hi) - unit_clamp(lo);
     // the cut's effect on the edge, by the lengths it removes and keeps (a cut exactly
     // at an end rounds a hair inside the interval: the length model, not the sign of
-    // one rounding, decides)
+    // one rounding, decides). A suggested bounds-the-face edge is not accepted here
+    // either: the length model reads the same ends the band sampled.
     let chord = end_side_chord(k, curve, t0, t1)?;
-    if (1.0 - width) * chord <= tolerance {
+    if !bounds_face && (1.0 - width) * chord <= tolerance {
         // the cut trims off no part of the edge the model resolves (the clip is at its
         // very end, or the whole edge is clear of it): the edge is untouched
         return Ok(clear);
@@ -1673,22 +1699,49 @@ fn classify_edge_crossing(
         }
         let clip_t = t0 + lambda * (t1 - t0);
         let clip = clip_point(k, curve, t0, t1, clip_t)?;
-        let proof = contact_proof(k, curve, interval, clip_t, clip, face, tolerance, edge)?;
+        let proof = contact_proof(
+            k,
+            &ContactProofRequest {
+                curve,
+                retained: interval,
+                clip_t,
+                clip,
+                face,
+                tolerance,
+                edge,
+            },
+        )?;
         return Ok(EdgeCrossing {
             event: CrossEvent::Removed { clip },
             proof: Some(proof),
         });
     }
     // the trimmed case: the retained interval keeps one side of the clip
-    let removes_low = lo.clamp(0.0, 1.0) > 0.0;
-    let clip_t = t0 + if removes_low { frac(lo) } else { frac(hi) } * (t1 - t0);
+    let removes_low = unit_clamp(lo) > 0.0;
+    let clip_fraction = if removes_low {
+        unit_clamp(lo)
+    } else {
+        unit_clamp(hi)
+    };
+    let clip_t = t0 + clip_fraction * (t1 - t0);
     let clip = clip_point(k, curve, t0, t1, clip_t)?;
     let retained = if removes_low {
         Extent1d::from_min_max(clip_t, t1)
     } else {
         Extent1d::from_min_max(t0, clip_t)
     };
-    let proof = contact_proof(k, curve, &retained, clip_t, clip, face, tolerance, edge)?;
+    let proof = contact_proof(
+        k,
+        &ContactProofRequest {
+            curve,
+            retained: &retained,
+            clip_t,
+            clip,
+            face,
+            tolerance,
+            edge,
+        },
+    )?;
     Ok(EdgeCrossing {
         event: CrossEvent::Trimmed {
             clip,
@@ -1705,7 +1758,7 @@ fn refusal(why: ReconstructionRefusal) -> SolidError {
 }
 
 /// `x` clamped to `[0, 1]`.
-fn frac(x: f64) -> f64 {
+fn unit_clamp(x: f64) -> f64 {
     x.clamp(0.0, 1.0)
 }
 
@@ -1727,48 +1780,69 @@ fn clip_point(k: &Kernel, curve: &Curve, t0: f64, t1: f64, clip_t: f64) -> Resul
     Ok(p0 + (p1 - p0) * ((clip_t - t0) / (t1 - t0)))
 }
 
+/// The request of one endpoint-contact certificate for a rebuilt edge (issue #13622's
+/// `contact_proof` parameter clump): the edge's curve over its retained interval, the
+/// clip the retained part ends at (its parameter and intended point), the moved face
+/// that cut it, and the summed tolerance bound. `edge` names the result edge for the
+/// typed refusal where nothing certifies.
+struct ContactProofRequest<'a> {
+    /// The edge's curve over `retained`.
+    curve: &'a Curve,
+    /// The retained part of the edge's interval.
+    retained: &'a crate::geom::extent1d::Extent1d,
+    /// The clip's parameter on the edge's interval.
+    clip_t: f64,
+    /// The clip point (the intended end point).
+    clip: Point3,
+    /// The moved face that cut the edge.
+    face: &'a MovedFaceCut,
+    /// The summed tolerance bound (the edge's and the face's), as
+    /// [`clearance::all_clear`] computes it.
+    tolerance: f64,
+    /// The result edge, named in the refusal where nothing certifies.
+    edge: crate::topology::EdgeId,
+}
+
 /// The endpoint-contact certificate of the retained part at its clip (issue #13622's
 /// record): `Proved` (the clip is the edge's only contact, in-or-on the face's trimmed
 /// region) keeps the event; `Unproved` refuses (nothing uncertain is built).
 fn contact_proof(
     k: &Kernel,
-    curve: &Curve,
-    retained: &crate::geom::extent1d::Extent1d,
-    clip_t: f64,
-    clip: Point3,
-    face: &MovedFaceCut,
-    tolerance: f64,
-    edge: crate::topology::EdgeId,
+    request: &ContactProofRequest<'_>,
 ) -> Result<clearance::endpoint_contact::ContactProof> {
     use crate::error::offset::ReconstructionRefusal;
     use crate::offset::offset_executive::clearance::endpoint_contact::{
-        separated_ending_on_face, ContactProof,
+        separated_ending_on_face, ContactProof, ContactRequest,
     };
-    let window = (retained.max() - retained.min()).max(f64::MIN_POSITIVE);
+    let window = (request.retained.max() - request.retained.min()).max(f64::MIN_POSITIVE);
     let proof = separated_ending_on_face(
         k,
-        curve,
-        retained,
-        clip_t,
-        clip,
-        &face.moved,
-        &face.region,
-        tolerance,
+        ContactRequest {
+            curve: request.curve,
+            interval: request.retained,
+            contact_t: request.clip_t,
+            contact_point: request.clip,
+            face: &request.face.moved,
+            region: &request.face.region,
+            tolerance: request.tolerance,
+        },
         window,
         usize::MAX,
     )?;
     if matches!(proof, ContactProof::Unproved(..)) {
-        return Err(refusal(ReconstructionRefusal::ClipUncertified { edge }));
+        return Err(refusal(ReconstructionRefusal::ClipUncertified {
+            edge: request.edge,
+        }));
     }
     Ok(proof)
 }
 
 /// One original edge's event in one reconstruction (issue #13622), named by the
-/// original edge's arena index (the correspondence mark's id).
+/// original edge (the correspondence mark's id).
 #[derive(Debug)]
 pub struct EdgeEventRecord {
-    /// The original edge's arena index.
-    original: u32,
+    /// The original edge (the correspondence mark's id).
+    original: crate::topology::EdgeId,
     /// What the moved faces' cuts do to its result edges.
     event: CrossEvent,
 }
@@ -1807,6 +1881,19 @@ struct ClipRecord {
     proof: Option<clearance::endpoint_contact::ContactProof>,
 }
 
+/// One tolerance the crossed-boundary reconstruction re-measured (issue #13622,
+/// `docs/validity-and-tolerances.md` §5.2): the entity it was measured on, and the
+/// tolerance before and after (a re-measured value never grows one).
+#[derive(Debug)]
+pub struct ToleranceChange {
+    /// The entity, labelled as in the tolerance report (`E3`, `V7`).
+    pub entity: String,
+    /// The tolerance before the re-measurement.
+    pub before: f64,
+    /// The tolerance after it (never above `before`).
+    pub after: f64,
+}
+
 /// What one crossed-boundary reconstruction did and proved (issue #13622): the events
 /// it fired per original edge, the correspondence map of the result's edges, the
 /// endpoint-contact proof per rebuilt edge (the kept-edge gate's records), the bridge
@@ -1824,13 +1911,13 @@ pub struct Reconstruction {
     )>,
     /// The correspondence map as captured after `move_faces`.
     map: EdgeMap,
-    /// The kept edges (original arena indices) the reconstruction rebuilt: no longer
+    /// The kept edges (the original edges) the reconstruction rebuilt: no longer
     /// kept as they were, their crossing certified by [`Self::proofs`] instead.
-    reconstructed_kept: BTreeSet<u32>,
+    reconstructed_kept: BTreeSet<crate::topology::EdgeId>,
     /// The bridge edges inserted.
     bridges: Vec<crate::topology::EdgeId>,
-    /// The tolerances re-measured (entity, old, new).
-    tolerances: Vec<(String, f64, f64)>,
+    /// The tolerances re-measured.
+    tolerances: Vec<ToleranceChange>,
 }
 
 impl Reconstruction {
@@ -1858,9 +1945,9 @@ impl Reconstruction {
         &self.map
     }
 
-    /// The kept edges (original arena indices) the reconstruction rebuilt.
+    /// The kept edges (the original edges) the reconstruction rebuilt.
     #[must_use]
-    pub fn reconstructed_kept(&self) -> &BTreeSet<u32> {
+    pub fn reconstructed_kept(&self) -> &BTreeSet<crate::topology::EdgeId> {
         &self.reconstructed_kept
     }
 
@@ -1870,9 +1957,9 @@ impl Reconstruction {
         &self.bridges
     }
 
-    /// The tolerances re-measured (entity, old, new).
+    /// The tolerances re-measured.
     #[must_use]
-    pub fn tolerances(&self) -> &[(String, f64, f64)] {
+    pub fn tolerances(&self) -> &[ToleranceChange] {
         &self.tolerances
     }
 
@@ -2243,7 +2330,6 @@ fn retrim_edge(
 /// spliced into their chains' gaps (the `squeeze_loops` unlink in reverse), a UV trim
 /// curve on each use, the manifold radial list [face1 up, face1 down, face2 down, face2
 /// up] (orientations alternating, or refused), and an `AddToBrep` notification.
-#[allow(clippy::too_many_arguments)]
 fn insert_bridge(
     k: &mut Kernel,
     b: &mut Brep,
@@ -2441,6 +2527,21 @@ fn restore_region_pair(
     Ok(())
 }
 
+/// The gaps measured on one edge by the tolerance formula (issue #13622,
+/// `docs/validity-and-tolerances.md` §5.2): the edge use's end to its loop neighbour's
+/// start (`g_ee`), the whole-edge edge/face gap (`g_ef`), and the largest face
+/// tolerance at the edge (the zone formula's floor).
+struct EdgeGaps {
+    /// The edge measured.
+    edge: crate::topology::EdgeId,
+    /// The largest `g_ee` over the edge's uses.
+    g_ee: f64,
+    /// The largest `g_ef` over the edge's uses.
+    g_ef: f64,
+    /// The largest face tolerance at the edge.
+    max_face: f64,
+}
+
 /// The tolerance pass of the reconstruction (issue #13622, `docs/validity-and-tolerances.md`
 /// §5.2, §7.2 steps 4-5, §8 and invariant 9): the gaps the production formula names are
 /// measured on the affected entities (an edge's `g_ee` between an edge use's end and its
@@ -2458,7 +2559,7 @@ fn tighten_reconstruction_tolerances(
     b: &mut Brep,
     edges: &[crate::topology::EdgeId],
     vertices: &[crate::topology::VertexId],
-) -> Result<Vec<(String, f64, f64)>> {
+) -> Result<Vec<ToleranceChange>> {
     use crate::geom::tol::{calc_edge_zone_tol_3d, calc_vertex_zone_tol_3d};
     use crate::topology::edge;
     use crate::topology::edgeuse::p1 as eu1;
@@ -2475,7 +2576,7 @@ fn tighten_reconstruction_tolerances(
     // the edge gaps the formula names: g_ee (an edge use's end to its loop neighbour's
     // start) and g_ef (the whole-edge edge/face gap, `calc_max_edge_face_gap` over the
     // edge's uses)
-    let mut measured: Vec<(crate::topology::EdgeId, f64, f64, f64)> = Vec::new();
+    let mut measured: Vec<EdgeGaps> = Vec::new();
     for &e in edges {
         k.check_cancelled(OP)?;
         let mut g_ee = 0.0_f64;
@@ -2498,16 +2599,26 @@ fn tighten_reconstruction_tolerances(
             .iter()
             .filter_map(|&f| b.face(f).ok().map(|r| r.tolerance))
             .fold(0.0_f64, f64::max);
-        measured.push((e, g_ee, g_ef, max_face));
+        measured.push(EdgeGaps {
+            edge: e,
+            g_ee,
+            g_ef,
+            max_face,
+        });
     }
-    for (e, g_ee, g_ef, max_face) in measured {
+    for gaps in measured {
+        let e = gaps.edge;
         let old = edge::tolerance(b, e)?;
-        let new = calc_edge_zone_tol_3d(k, g_ee, g_ef, Some(max_face), None);
+        let new = calc_edge_zone_tol_3d(k, gaps.g_ee, gaps.g_ef, Some(gaps.max_face), None);
         // §7.2 step 4, "set without the only-grow guard": a stored tolerance larger
         // than its gaps need shrinks; a larger one is never set (§8, invariant 9)
         if new < old {
             edge::set_tolerance(b, e, new, false, false)?;
-            out.push((format!("E{}", e.index()), old, new));
+            out.push(ToleranceChange {
+                entity: format!("E{}", e.index()),
+                before: old,
+                after: new,
+            });
         }
     }
     // the vertex bounds, calculated separately (§5.2): the vertex/edge and vertex/face
@@ -2539,7 +2650,11 @@ fn tighten_reconstruction_tolerances(
         let new = calc_vertex_zone_tol_3d(k, g_ve, g_vf, Some(max_edge), None);
         if new < old {
             vertex::set_tolerance(b, v, new, false, false)?;
-            out.push((format!("V{}", v.index()), old, new));
+            out.push(ToleranceChange {
+                entity: format!("V{}", v.index()),
+                before: old,
+                after: new,
+            });
         }
     }
     Ok(out)
@@ -2609,13 +2724,15 @@ fn validate_completed_boundary(
             };
             let Ok(clearance::endpoint_contact::ContactProof::Proved(_)) = contact_proof(
                 k,
-                &curve,
-                &interval,
-                clip.clip_t,
-                clip.clip,
-                face,
-                tolerance,
-                e,
+                &ContactProofRequest {
+                    curve: &curve,
+                    retained: &interval,
+                    clip_t: clip.clip_t,
+                    clip: clip.clip,
+                    face,
+                    tolerance,
+                    edge: e,
+                },
             ) else {
                 return Err(refusal(ReconstructionRefusal::BoundaryInvalid {
                     fault: BoundaryFault::ClipOutsideRegion { edge: e },
@@ -2644,7 +2761,7 @@ fn reconstruct_crossed_boundaries(
     b: &mut Brep,
     map: &EdgeMap,
     kept: &[(crate::topology::EdgeId, KeptEdge)],
-    crossable: &BTreeSet<u32>,
+    crossable: &BTreeSet<crate::topology::EdgeId>,
     notifications: &mut OffsetNotifications<'_>,
 ) -> Result<Reconstruction> {
     use crate::blend::fillet_section::interval::Ivl;
@@ -2661,7 +2778,7 @@ fn reconstruct_crossed_boundaries(
     //    their endpoint-contact proofs
     let mut events: Vec<EdgeEventRecord> = Vec::new();
     let mut clips: Vec<ClipRecord> = Vec::new();
-    let mut reconstructed_kept: BTreeSet<u32> = BTreeSet::new();
+    let mut reconstructed_kept: BTreeSet<crate::topology::EdgeId> = BTreeSet::new();
     // a cut the endpoint certificate's scope cannot decide (a non-planar moved face):
     // the reconstruction engages only with the events that fire, and refuses then
     let mut undecided: Option<SolidError> = None;
@@ -2751,7 +2868,7 @@ fn reconstruct_crossed_boundaries(
             continue;
         };
         if event != CrossEvent::Clear {
-            if kept.iter().any(|(id, _)| id.index() == original) {
+            if kept.iter().any(|(id, _)| *id == original) {
                 reconstructed_kept.insert(original);
             }
             events.push(EdgeEventRecord { original, event });
@@ -4991,14 +5108,14 @@ mod tests {
         let mut k = Kernel::default();
         let events = edge::notification_test_support::install(&mut k.context);
         let (mut b, top, tilted) = named_case(&mut k);
-        let originals: Vec<(u32, Point3, Point3)> = b
+        let originals: Vec<(crate::topology::EdgeId, Point3, Point3)> = b
             .edges()
             .iter()
             .map(|(e, _)| {
                 let c = edge::curve(&b, e).unwrap().unwrap().clone();
                 let i = edge::interval(&b, e).unwrap();
                 (
-                    e.index(),
+                    e,
                     c.evaluate_point(&k, i.min()).unwrap(),
                     c.evaluate_point(&k, i.max()).unwrap(),
                 )
@@ -5083,7 +5200,8 @@ mod tests {
                 if alive.contains(e) {
                     assert!(
                         b.edges().iter().any(|(x, _)| x == *e),
-                        "original {original}: E{} died in the weld",
+                        "original E{}: E{} died in the weld",
+                        original.index(),
                         e.index()
                     );
                 }
@@ -5144,19 +5262,29 @@ mod tests {
         // the rule shrinks what its gaps do not need and never grows
         let tolerances = reconstruction.tolerances();
         assert!(
-            tolerances.iter().all(|(_, old, new)| new < old),
+            tolerances.iter().all(|t| t.after < t.before),
             "{tolerances:?}"
         );
         // only the two corner vertices move (1.00001 -> 1e-5): the edge tolerances are
         // left unchanged, their whole-edge bounds do not justify changing them
         assert!(
-            tolerances.iter().all(|(who, _, _)| who.starts_with('V')),
+            tolerances.iter().all(|t| t.entity.starts_with('V')),
             "{tolerances:?}"
         );
         assert_eq!(tolerances.len(), 2, "{tolerances:?}");
-        for (who, old, new) in tolerances {
-            assert!((old - 1.00001).abs() < 1.0e-5, "{who} {old}");
-            assert!((new - 1.0e-5).abs() < 1.0e-12, "{who} {new}");
+        for t in tolerances {
+            assert!(
+                (t.before - 1.00001).abs() < 1.0e-5,
+                "{} {}",
+                t.entity,
+                t.before
+            );
+            assert!(
+                (t.after - 1.0e-5).abs() < 1.0e-12,
+                "{} {}",
+                t.entity,
+                t.after
+            );
         }
         // the corner edges keep the zone tolerance (re-measured: unchanged)
         for v in [
@@ -5332,6 +5460,120 @@ mod tests {
                 ))
             ),
             "the non-planar moved face was not refused"
+        );
+    }
+
+    /// The kept-edge gate certifies the rebuilt group per result edge (issue #13622's
+    /// review, S1): lamina twins map one original to several result edges, and every
+    /// SURVIVING rebuilt result edge must carry its own `ContactProof::Proved` — a
+    /// group where one twin has a proof and another rebuilt twin does not refuses typed
+    /// (`ClipUncertified`), where one proof for the whole group used to pass. A severed
+    /// edge needs no proof (it is not in the result).
+    #[test]
+    fn a_twin_group_with_one_proof_missing_refuses_the_gate() {
+        use crate::error::offset::ReconstructionRefusal;
+        use crate::offset::offset_executive::clearance::endpoint_contact::{
+            ContactProof, ContactReport,
+        };
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 2.0, 2.0, 2.0).unwrap();
+        let mut ids = b.edges().iter().map(|(e, _)| e).collect::<Vec<_>>();
+        ids.sort_unstable();
+        let (twin_a, twin_b) = (ids[0], ids[1]);
+        // the group of one original: the two live twins and a severed result edge
+        let original = crate::topology::EdgeId::from_index(u32::MAX);
+        let severed = crate::topology::EdgeId::from_index(u32::MAX - 1);
+        let proved = || {
+            ContactProof::Proved(ContactReport {
+                incidence: 0.0,
+                isolation_boxes: 0,
+                remainder_boxes: 0,
+                region_boxes: 0,
+                root_t: None,
+            })
+        };
+        let mut map = BTreeMap::new();
+        map.insert(original, vec![twin_a, twin_b, severed]);
+        let mut reconstructed_kept = BTreeSet::new();
+        reconstructed_kept.insert(original);
+        // one twin's proof alone: the other rebuilt twin carries none, refused typed
+        let reconstruction = Reconstruction {
+            events: Vec::new(),
+            proofs: vec![(twin_a, proved())],
+            map: map.clone(),
+            reconstructed_kept: reconstructed_kept.clone(),
+            bridges: Vec::new(),
+            tolerances: Vec::new(),
+        };
+        let r = refuse_kept_edges_not_clear(&mut k, &mut b, &[], &reconstruction);
+        assert!(
+            matches!(
+                r.unwrap_err().failure().map(|f| &f.reason),
+                Some(crate::error::Reason::Offset(
+                    OffsetFailure::Reconstruction {
+                        why: ReconstructionRefusal::ClipUncertified { .. }
+                    }
+                ))
+            ),
+            "a rebuilt twin without its own proof was not refused"
+        );
+        // each surviving twin its own proof: accepted (the severed edge needs none)
+        let reconstruction = Reconstruction {
+            events: Vec::new(),
+            proofs: vec![(twin_a, proved()), (twin_b, proved())],
+            map,
+            reconstructed_kept,
+            bridges: Vec::new(),
+            tolerances: Vec::new(),
+        };
+        refuse_kept_edges_not_clear(&mut k, &mut b, &[], &reconstruction).unwrap();
+    }
+
+    /// The "bounds the face" class (issue #13622's review, S2): an edge whose sampled
+    /// tolerance band lies in the moved face's surface is never classified `Clear` on
+    /// the samples alone. The certified strict predicate must confirm it
+    /// (`clearance::separated` over the trimmed region); where that certificate fails
+    /// and no endpoint contact certifies, the event logic refuses the uncertifiable
+    /// clip typed (`ClipUncertified`) — where the sampled band used to return `Clear`.
+    #[test]
+    fn an_edge_that_bounds_the_moved_face_is_not_clear_on_the_sampled_band() {
+        use crate::error::offset::ReconstructionRefusal;
+        use crate::geom::extent1d::Extent1d;
+        let k = Kernel::default();
+        let surface = Surface::from(Plane::from_normal(
+            Point3::new(0.0, 0.0, -1.0),
+            Vec3::new(-1.0, -1.0, 1.0),
+        ));
+        let face = cut_face(
+            FaceId::from_index(0),
+            surface,
+            Extent2d::from_bounds(-10.0, -10.0, 10.0, 10.0),
+        );
+        // the line z = x + y - 1 from (0, 1, 0) to (2, 0, 1): its whole curve lies in
+        // the face's plane (the sampled band is 0) within the face's trimmed region
+        let in_plane = Curve::from(crate::curve::line::Line::from_points(
+            Point3::new(0.0, 1.0, 0.0),
+            Point3::new(2.0, 0.0, 1.0),
+            3,
+        ));
+        let r = classify_edge_crossing(
+            &k,
+            &in_plane,
+            &Extent1d::from_min_max(0.0, 1.0),
+            &face,
+            2.0e-5,
+            crate::topology::EdgeId::from_index(0),
+        );
+        assert!(
+            matches!(
+                r.unwrap_err().failure().map(|f| &f.reason),
+                Some(crate::error::Reason::Offset(
+                    OffsetFailure::Reconstruction {
+                        why: ReconstructionRefusal::ClipUncertified { .. }
+                    }
+                ))
+            ),
+            "the sampled band was accepted without a certificate"
         );
     }
 }
