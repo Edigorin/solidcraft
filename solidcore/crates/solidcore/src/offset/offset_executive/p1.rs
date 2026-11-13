@@ -453,10 +453,13 @@ impl OffsetExecutive {
         self.kept_edgeuses.contains(&edgeuse)
     }
 
-    /// Not upstream: the edges [`Self::keep_unmoved_edges`] kept, as their curves over
-    /// their intervals with the tolerance each must stay clear within (its own, at least
-    /// the body's), for the local operation's check that the faces it moved stay clear of
-    /// them ([`super::clearance::all_clear`]). `original` is the B-rep the executive ran on.
+    /// Not upstream: the edges [`Self::keep_unmoved_edges`] kept, each with its id and
+    /// its curve over its interval with the tolerance each must stay clear within (its
+    /// own, at least the body's), for the local operation's check that the faces it moved
+    /// stay clear of them ([`super::clearance::all_clear`]) and for the crossed-boundary
+    /// reconstruction's event classification (`topology::brep::local_operation`,
+    /// issue #13622), which names the events by the original edge's id.
+    /// `original` is the B-rep the executive ran on.
     ///
     /// # Errors
     ///
@@ -465,15 +468,18 @@ impl OffsetExecutive {
     pub(crate) fn kept_edge_curves(
         &self,
         original: &Brep,
-    ) -> Result<Vec<super::clearance::KeptEdge>> {
+    ) -> Result<Vec<(EdgeId, super::clearance::KeptEdge)>> {
         let mut kept = Vec::new();
         for &e in &self.kept_edges {
             let curve = edge::curve(original, e)?.ok_or_else(|| SolidError::null_pointer(OP))?;
-            kept.push(super::clearance::KeptEdge {
-                curve: curve.clone(),
-                interval: edge::interval(original, e)?,
-                tolerance: edge::tolerance(original, e)?.max(original.tolerance()),
-            });
+            kept.push((
+                e,
+                super::clearance::KeptEdge {
+                    curve: curve.clone(),
+                    interval: edge::interval(original, e)?,
+                    tolerance: edge::tolerance(original, e)?.max(original.tolerance()),
+                },
+            ));
         }
         Ok(kept)
     }
