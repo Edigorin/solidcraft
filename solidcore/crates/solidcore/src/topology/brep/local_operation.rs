@@ -1828,6 +1828,19 @@ fn classify_edge_crossing(
     } else {
         g0 / (g0 - g1)
     };
+    let chord = end_side_chord(k, curve, t0, t1)?;
+    // a cut exactly at an end rounds a hair outside [0, 1]: the length model decides,
+    // not the sign of one rounding. The clip point's displacement from the end,
+    // |lambda| * chord, is within the tolerance the length model resolves (the
+    // outward-rounded sum of the edge's and the face's tolerances); a displacement
+    // beyond it is a real beyond-end cut and stays refused.
+    let lambda = if lambda < 0.0 && -lambda * chord <= tolerance {
+        0.0
+    } else if lambda > 1.0 && (lambda - 1.0) * chord <= tolerance {
+        1.0
+    } else {
+        lambda
+    };
     let (lo, hi) = if g1 > g0 {
         // the side grows: the solid side is the interval's low part [0, lambda]
         (0.0_f64, lambda)
@@ -1840,7 +1853,6 @@ fn classify_edge_crossing(
     // at an end rounds a hair inside the interval: the length model, not the sign of
     // one rounding, decides). A suggested bounds-the-face edge is not accepted here
     // either: the length model reads the same ends the band sampled.
-    let chord = end_side_chord(k, curve, t0, t1)?;
     if !bounds_face && (1.0 - width) * chord <= tolerance {
         // the cut trims off no part of the edge the model resolves (the clip is at its
         // very end, or the whole edge is clear of it): the edge is untouched
@@ -3132,6 +3144,57 @@ fn reconstruct_crossed_boundaries(
             if kept.iter().any(|(id, _)| *id == original) {
                 reconstructed_kept.insert(original);
             }
+            // every surviving rebuilt member carries its own certificate (issue
+            // #13622): a lamina twin that proposed no cut of its own is certified at
+            // the group's decided clip, on its own curve
+            let model = clips
+                .iter()
+                .find(|c| result_edges.contains(&c.edge))
+                .map(|c| (c.face, c.clip, c.clip_t, c.removes_low, c.proof.is_some()));
+            if let Some((model_face, clip, clip_t, removes_low, _)) = model {
+                if matches!(event, CrossEvent::Trimmed { .. }) {
+                    for &e in result_edges.iter() {
+                        if clips.iter().any(|c| c.edge == e)
+                            || !b.edges().iter().any(|(x, _)| x == e)
+                        {
+                            continue;
+                        }
+                        let Some(record) =
+                            b.edges().iter().find(|(x, _)| *x == e).map(|(_, r)| r)
+                        else {
+                            continue;
+                        };
+                        let Some(curve) = record.curve.clone() else {
+                            return Err(null("the edge's curve"));
+                        };
+                        let Some(face) = cuts.iter().find(|f| f.face == model_face) else {
+                            continue;
+                        };
+                        let tolerance =
+                            (Ivl::from(record.tolerance) + Ivl::from(face.moved.tolerance)).hi;
+                        let proof = contact_proof(
+                            k,
+                            &ContactProofRequest {
+                                curve: &curve,
+                                retained: &record.interval,
+                                clip_t,
+                                clip,
+                                face,
+                                tolerance,
+                                edge: e,
+                            },
+                        )?;
+                        clips.push(ClipRecord {
+                            edge: e,
+                            face: model_face,
+                            clip,
+                            clip_t,
+                            removes_low,
+                            proof: Some(proof),
+                        });
+                    }
+                }
+            }
             events.push(EdgeEventRecord { original, event });
         }
     }
@@ -3185,7 +3248,10 @@ fn reconstruct_crossed_boundaries(
     let naming = b.naming();
     let key_of = move |e: EntityRef| crate::topology::scheme_owner_identity(naming, e);
     // 2. SEVER the removed edges and MERGE the lamina twins a surviving group carries,
-    //    under the caller's notification identities
+    //    under the caller's notification identities. A merged twin's records follow it
+    //    onto the survivor (issue #13622: the gate reads the survivor's proof)
+    let mut survivor_of: BTreeMap<crate::topology::EdgeId, crate::topology::EdgeId> =
+        BTreeMap::new();
     Context::with_notification_context(k, |k, context| -> Result<()> {
         let mut env = NotifyEnv {
             records: notifications.records,
@@ -3242,6 +3308,7 @@ fn reconstruct_crossed_boundaries(
             if has_event || at_corner {
                 if let [first, second] = alive.as_slice() {
                     merge_lamina_twins(b, *first, *second)?;
+                    survivor_of.insert(*second, *first);
                 }
             }
         }
@@ -3477,7 +3544,14 @@ fn reconstruct_crossed_boundaries(
     validate_completed_boundary(k, b, &clips, &bridges, &affected_faces)?;
     let proofs = clips
         .into_iter()
-        .filter_map(|c| c.proof.map(|p| (c.edge, p)))
+        .filter_map(|c| {
+            c.proof.map(|p| {
+                // a merged twin's certificate is the survivor's: the two lamina edges
+                // stand for one geometric edge (issue #13622)
+                let edge = survivor_of.get(&c.edge).copied().unwrap_or(c.edge);
+                (edge, p)
+            })
+        })
         .collect();
     Ok(Reconstruction {
         events,
