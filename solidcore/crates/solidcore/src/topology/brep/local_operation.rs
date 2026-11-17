@@ -2608,6 +2608,14 @@ fn retrim_edge(
     use crate::topology::edge;
     use crate::topology::edgeuse::p2 as eu2;
     let ivl = edge::interval(b, e)?;
+    eprintln!(
+        "PROBE retrim E{} clip_t={:?} drop_min={} ivl=({:?},{:?})",
+        e.index(),
+        clip_t,
+        drop_min,
+        ivl.min(),
+        ivl.max()
+    );
     let next = if drop_min {
         crate::geom::extent1d::Extent1d::from_min_max(clip_t, ivl.max())
     } else {
@@ -2923,6 +2931,40 @@ fn tighten_reconstruction_tolerances(
             }
         }
         if g_ee > bound || g_ef > bound {
+            {
+                let rec = b.edge(e)?;
+                eprintln!(
+                    "PROBE gap-refused E{} g_ee={:?} g_ef={:?} ivl=({:?},{:?}) ends={:?}",
+                    e.index(),
+                    g_ee,
+                    g_ef,
+                    rec.interval.min(),
+                    rec.interval.max(),
+                    rec.vertices
+                );
+                for eu in edge::edgeuses(b, e, None, None)? {
+                    let face = eu1::face(b, eu).ok().flatten();
+                    let (s, t) = use_ends(b, eu)?;
+                    let pt = |v: Option<crate::topology::VertexId>| {
+                        v.and_then(|v| b.vertex(v).ok().map(|r| r.point))
+                    };
+                    let cw = eu1::cw_edgeuse(b, eu)?;
+                    let cw_start = match cw {
+                        Some(n) => match use_ends(b, n)? {
+                            (s, _) => pt(s),
+                        },
+                        None => None,
+                    };
+                    eprintln!(
+                        "PROBE   eu={:?} face={:?} start={:?} end={:?} cw_start={:?}",
+                        eu,
+                        face,
+                        pt(s),
+                        pt(t),
+                        cw_start
+                    );
+                }
+            }
             return refuse_gap(g_ee.max(g_ef));
         }
         let max_face = edge::faces(b, e, None)?
@@ -3325,6 +3367,18 @@ fn reconstruct_crossed_boundaries(
             events.push(EdgeEventRecord { original, event });
         }
     }
+    for rec in &events {
+        eprintln!(
+            "PROBE event orig={:?} kind={:?}",
+            rec.original,
+            match rec.event {
+                CrossEvent::Clear => "Clear".to_string(),
+                CrossEvent::Removed { clip } => format!("Removed({clip:?})"),
+                CrossEvent::Trimmed { clip, clip_t, removes_low } =>
+                    format!("Trimmed(clip={clip:?} t={clip_t:?} drop_min={removes_low})"),
+            }
+        );
+    }
     if events.is_empty() {
         // (issue #13622's hook) obligations are not suppressible: where a cut the
         // endpoint certificate's scope cannot decide left one undecided, its typed
@@ -3374,6 +3428,21 @@ fn reconstruct_crossed_boundaries(
     let mut affected_faces: Vec<FaceId> = Vec::new();
     let naming = b.naming();
     let key_of = move |e: EntityRef| crate::topology::scheme_owner_identity(naming, e);
+    let degen = |b: &Brep, stage: &str| {
+        for (x, r) in b.edges().iter() {
+            if r.vertices[0] == r.vertices[1] {
+                eprintln!(
+                    "PROBE degen-{} E{} v={:?} ivl=({:?},{:?})",
+                    stage,
+                    x.index(),
+                    r.vertices,
+                    r.interval.min(),
+                    r.interval.max()
+                );
+            }
+        }
+    };
+    degen(b, "post-exec");
     // 2. SEVER the removed edges and MERGE the lamina twins a surviving group carries,
     //    under the caller's notification identities. A merged twin's clip records follow
     //    it onto the survivor at the merge (issue #13622: the corner repair, the
@@ -3457,6 +3526,7 @@ fn reconstruct_crossed_boundaries(
             }));
         }
     }
+    degen(b, "after2");
     // 3. the cut corner: every edge incident to a corner vertex takes the clip point on
     //    its curve (its own certified clip, else the intended point its curve passes
     //    through: the projection of the clip onto the curve, exact for the affine
@@ -3564,6 +3634,7 @@ fn reconstruct_crossed_boundaries(
             }));
         }
     }
+    degen(b, "after3");
     // 4. VERTEX SPLIT at the diverging ends: one copy per distinct clip point beyond
     //    the first (deterministic: the clip points' order), then RETRIM every corner
     //    edge to its clip and move each clip vertex's point to its intended point
@@ -3575,13 +3646,43 @@ fn reconstruct_crossed_boundaries(
         k.check_cancelled(OP)?;
         let incident = crate::topology::vertex::edges(b, v, None)?;
         let mut groups: Vec<(Point3, Vec<crate::topology::EdgeId>)> = Vec::new();
+        let mut keeps_end_here = false;
         for ce in &corner_edges {
             if !incident.contains(&ce.edge) {
                 continue;
             }
-            match groups.iter_mut().find(|(p, _)| *p == ce.clip) {
+            // (issue #13622) only the end the cut takes diverges at this vertex: an
+            // edge whose dropped end is at another clip keeps its end here, and a kept
+            // end lands on the clip at its own corner (the corner's intended point,
+            // which the stored point drifts from by the stored coordinates' rounding).
+            // Filing a kept end under the dropped end's clip instead pulls its vertex
+            // across the face and collapses the edge at the glue
+            let record = b.edge(ce.edge)?;
+            let Some(curve) = record.curve.clone() else {
+                return Err(null("the edge's curve"));
+            };
+            let interval = record.interval;
+            let tolerance = record.tolerance.max(b.tolerance());
+            let (p_min, p_max) = (
+                curve.evaluate_point(k, interval.min())?,
+                curve.evaluate_point(k, interval.max())?,
+            );
+            let dropped = if ce.drop_min { p_min } else { p_max };
+            let v_point = b.vertex(v)?.point;
+            let key = if dropped.distance(v_point) <= tolerance {
+                ce.clip
+            } else if let Some(at_v) = clip_points
+                .iter()
+                .find(|p| p.distance(v_point) <= tolerance)
+            {
+                *at_v
+            } else {
+                keeps_end_here = true;
+                continue;
+            };
+            match groups.iter_mut().find(|(p, _)| *p == key) {
                 Some((_, es)) => es.push(ce.edge),
-                None => groups.push((ce.clip, vec![ce.edge])),
+                None => groups.push((key, vec![ce.edge])),
             }
         }
         groups.sort_by(|(p, _), (q, _)| {
@@ -3590,7 +3691,7 @@ fn reconstruct_crossed_boundaries(
                 .unwrap_or(core::cmp::Ordering::Equal)
         });
         for (index, (p, es)) in groups.iter().enumerate() {
-            let holder = if index == 0 {
+            let holder = if index == 0 && !keeps_end_here {
                 v
             } else {
                 split_vertex(b, v, es)?
@@ -3612,6 +3713,34 @@ fn reconstruct_crossed_boundaries(
             touched_vertices.push(v);
         }
     }
+    degen(b, "after4");
+    {
+        use crate::topology::edgeuse::p1 as eu1;
+        let x = crate::topology::EdgeId::from_index(54);
+        let r = b.edge(x)?;
+        let mut use_v = Vec::new();
+        for eu in crate::topology::edge::edgeuses(b, x, None, None)? {
+            let v = eu1::vertexuse(b, eu)?
+                .and_then(|vu| crate::topology::vertexuse::vertex(b, vu).ok().flatten());
+            use_v.push((eu, v, v.map(|q| b.vertex(q).map(|r| r.point).ok())));
+        }
+        let ends: Vec<_> = r
+            .curve
+            .as_ref()
+            .map(|c| {
+                vec![
+                    c.evaluate_point(k, r.interval.min()).ok(),
+                    c.evaluate_point(k, r.interval.max()).ok(),
+                ]
+            })
+            .unwrap_or_default();
+        eprintln!(
+            "PROBE e54-after4 rec={:?} uses={:?} curve_ends={:?}",
+            (r.vertices, r.interval.min(), r.interval.max()),
+            use_v,
+            ends
+        );
+    }
     // 5. MERGE the coincident intended points (`p5::glue_vertices`): the clip point's
     //    vertices become one
     for (_, holders) in &mut clip_vertices {
@@ -3621,6 +3750,12 @@ fn reconstruct_crossed_boundaries(
             let doomed: Vec<_> = holders.iter().skip(1).copied().collect();
             for &gone in &doomed {
                 if gone != survivor {
+                    eprintln!(
+                        "PROBE glue p-survivor={:?} survivor={:?} gone={:?}",
+                        b.vertex(survivor).map(|r| r.point),
+                        survivor,
+                        gone
+                    );
                     p5::glue_vertices(k, b, Some(survivor), Some(gone), None)?;
                     touched_vertices.retain(|&x| x != gone);
                 }
@@ -3631,6 +3766,7 @@ fn reconstruct_crossed_boundaries(
         }
     }
     b.refresh_cached_topology();
+    degen(b, "after5");
     // 6. BRIDGE: the corner gaps left (the cut the clip removed from the faces that
     //    bounded it) close with one four-use edge per gap pair
     let mut gap_slots: BTreeMap<
@@ -3651,6 +3787,14 @@ fn reconstruct_crossed_boundaries(
         if u == w {
             continue;
         }
+        eprintln!(
+            "PROBE gap6 lu={:?} u={:?}{:?} w={:?}{:?}",
+            lu,
+            u,
+            b.vertex(u).map(|r| r.point),
+            w,
+            b.vertex(w).map(|r| r.point)
+        );
         let pair = [u.index(), w.index()];
         let pair = [pair[0].min(pair[1]), pair[0].max(pair[1])];
         gap_slots.entry(pair).or_default().push((lu, prev, next));
@@ -3669,6 +3813,14 @@ fn reconstruct_crossed_boundaries(
                 crate::topology::VertexId::from_index(high),
             );
             let e = insert_bridge(k, b, a, by, slots, &mut env)?;
+            eprintln!(
+                "PROBE bridge a={:?}{:?} by={:?}{:?} slots={}",
+                a,
+                b.vertex(a).map(|r| r.point),
+                by,
+                b.vertex(by).map(|r| r.point),
+                slots.len()
+            );
             bridges.push(e);
             touched_edges.push(e);
             for &(lu, _, _) in slots {
@@ -3683,6 +3835,7 @@ fn reconstruct_crossed_boundaries(
         }
         Ok(())
     })??;
+    degen(b, "after6");
     // 7. the region pair `move_faces` dropped, the affected tolerances re-measured
     //    (never grown), and the completed boundary validated
     Context::with_notification_context(k, |k, context| -> Result<()> {
