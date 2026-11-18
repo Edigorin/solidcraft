@@ -1911,7 +1911,9 @@ fn classify_edge_crossing(
 }
 
 /// The refusal of an uncertifiable clip.
+#[track_caller]
 fn refusal(why: ReconstructionRefusal) -> SolidError {
+    eprintln!("PROBE refusal at {}", std::panic::Location::caller());
     Failure::new(OP, OffsetFailure::Reconstruction { why }).into_error()
 }
 
@@ -2001,6 +2003,16 @@ fn contact_proof(
         usize::MAX,
     )?;
     if matches!(proof, ContactProof::Unproved(..)) {
+        eprintln!(
+            "PROBE unproved edge={:?} clip_t={:?} clip={:?} ret=({:?},{:?}) tol={:?} proof={:?}",
+            request.edge,
+            request.clip_t,
+            (request.clip.x, request.clip.y, request.clip.z),
+            request.retained.min(),
+            request.retained.max(),
+            request.tolerance,
+            proof
+        );
         return Err(refusal(ReconstructionRefusal::ClipUncertified {
             edge: request.edge,
         }));
@@ -3572,6 +3584,14 @@ fn reconstruct_crossed_boundaries(
             .unwrap_or(core::cmp::Ordering::Equal)
     });
     clip_points.dedup();
+    eprintln!(
+        "PROBE cps n={:?} pts={:?}",
+        clip_points.len(),
+        clip_points
+            .iter()
+            .map(|p| (p.x, p.y, p.z))
+            .collect::<Vec<_>>()
+    );
     let corner_points: Vec<Point3> = corner_vertices
         .iter()
         .map(|&cv| b.vertex(cv).map(|r| r.point))
@@ -3635,6 +3655,17 @@ fn reconstruct_crossed_boundaries(
                     .copied()
                     .filter(|(p, _)| p.distance(end) <= tolerance)
                     .collect();
+                eprintln!(
+                    "PROBE lookup E{:?} ivl=({:?},{:?}) drop_min={} interior={:?} at_end={:?} pmin={:?} pmax={:?}",
+                    e,
+                    interval.min(),
+                    interval.max(),
+                    drop_min,
+                    interior.iter().map(|(p, t)| (p.x, p.y, p.z, *t)).collect::<Vec<_>>(),
+                    at_end.iter().map(|(p, t)| (p.x, p.y, p.z, *t)).collect::<Vec<_>>(),
+                    (p_min.x, p_min.y, p_min.z),
+                    (p_max.x, p_max.y, p_max.z)
+                );
                 let (p, t) = match (interior.as_slice(), at_end.as_slice()) {
                     ([one], _) | ([], [one]) => *one,
                     ([], []) => {

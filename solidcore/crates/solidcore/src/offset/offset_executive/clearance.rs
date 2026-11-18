@@ -1151,6 +1151,26 @@ pub(crate) mod endpoint_contact {
             [jac[0][1], jac[1][1], Ivl::from(0.0) - fprime[1]],
             [jac[0][2], jac[1][2], Ivl::from(0.0) - fprime[2]],
         ];
+        {
+            let n = plane.normal;
+            let ndf = Ivl::from(n.x) * fprime[0]
+                + Ivl::from(n.y) * fprime[1]
+                + Ivl::from(n.z) * fprime[2];
+            let span = Ivl::new(request.interval.min(), request.interval.max());
+            let side_span = curve
+                .over_ext(span)?
+                .map(|pts| plane.side(pts))
+                .map(|g| (g.lo, g.hi));
+            eprintln!(
+                "PROBE jac t={:?} fprime={:?} n_dot_f={:?} g0={:?} side_span={:?} n={:?}",
+                contact_t,
+                fprime.map(|c| (c.lo, c.hi)),
+                (ndf.lo, ndf.hi),
+                g0.map(|c| (c.lo, c.hi)),
+                side_span,
+                (n.x, n.y, n.z)
+            );
+        }
         let Some(c) = inverse3(j0) else {
             return Ok(ContactProof::Unproved(
                 ContactRefusal::SingularJacobian,
